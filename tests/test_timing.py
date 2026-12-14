@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from wechat_dot_bridge.store import Store
-from wechat_dot_bridge.timing import record, report
+from wechat_dot_bridge.timing import record, report, summarize
 
 
 class TimingTests(unittest.TestCase):
@@ -69,3 +69,20 @@ class TimingTests(unittest.TestCase):
         self.assertIsNone(result['phase_ms']['receive_to_first_accept'])
         self.assertIsNone(result['phase_ms']['callback_to_dispatch'])
         self.assertIsNone(result['phase_ms']['dispatch_to_read_thread'])
+
+    def test_summary_distinguishes_progress_and_all_parts_of_final(self):
+        self.store.queue_reply(self.mid, 'progress', final=False)
+        self.now += 1
+        self.store.finish_send(self.mid, 'accepted', reply_id=self.store.claim_send()['reply_id'])
+        self.store.queue_reply(self.mid, 'x' * 4000)
+        self.now += 1
+        self.store.finish_send(self.mid, 'accepted', reply_id=self.store.claim_send()['reply_id'])
+        summary = summarize(report(self.store))
+        self.assertEqual(summary['phase_ms']['receive_to_first_accept']['p50'], 1000)
+        self.assertEqual(summary['phase_ms']['receive_to_final_accept']['count'], 0)
+        self.now += 1
+        self.store.finish_send(self.mid, 'accepted', reply_id=self.store.claim_send()['reply_id'])
+        summary = summarize(report(self.store))
+        self.assertEqual(summary['phase_ms']['receive_to_final_accept']['p95'], 3000)
+        self.assertNotIn(self.mid, json.dumps(summary))
+        self.assertNotIn('PRIVATE', json.dumps(summary))

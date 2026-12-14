@@ -41,14 +41,33 @@ def diagnostics(store, threshold=300):
             AND r.status IN ('failed','uncertain','context_required','auth_required')
             AND m.account=? AND m.peer=? ORDER BY r.rowid DESC LIMIT 50""", scope):
             issues.append(dict(message_id=row['message_id'],code='reply_'+row['status'],error=row['error']))
+        notifications = store.notification_summary(now)
+        for state in ("failed", "expired", "context_required", "auth_required", "uncertain", "partial"):
+            # Uncertain and partially delivered sends require review regardless of age.
+            window = "total" if state in {"uncertain", "partial"} else "last_24h"
+            count = notifications[window].get(state, 0)
+            if count:
+                issues.append(dict(code="notification_" + state, count=count))
+        if (notifications["oldest_queued_seconds"] or 0) > threshold:
+            issues.append(dict(code="notification_stalled", age_seconds=notifications["oldest_queued_seconds"]))
         if binding and binding['last_error']:
             issues.append(dict(code='channel_error',error=binding['last_error']))
-        if binding and not any(s['status']=='active' and (s['refresh_before'] is None or s['refresh_before']>now) for s in subscriptions(store)):
-            issues.append(dict(code='subscription_inactive'))
+        subscribed = any(s["status"] == "active" and (s["refresh_before"] is None or s["refresh_before"] > now)
+                         for s in subscriptions(store))
+        if binding and not subscribed:
+            issues.append(dict(code="subscription_inactive"))
+        ready = bool(binding and binding["enabled"] and binding["status"] == "ready" and not binding["last_error"])
+        failed_events = store.db.execute("""SELECT count(*) FROM deliveries d
+            JOIN messages m ON m.id=d.message_id JOIN message_work w ON w.message_id=m.id
+            WHERE m.account=? AND m.peer=? AND w.state!='completed' AND d.status='failed'""",
+            scope).fetchone()[0]
+        if failed_events:
+            issues.append(dict(code="event_delivery_failed", count=failed_events))
         from .maintenance import storage_status
         storage = storage_status(store)
         issues.extend({'code': code} for code in storage['warnings'])
-        return {'healthy':not issues,'issues':issues}
+        return {"healthy": not issues, "issues": issues, "notifications": notifications,
+                "channel_ready": ready, "subscription_active": subscribed}
 
 
 def backup(store, destination):

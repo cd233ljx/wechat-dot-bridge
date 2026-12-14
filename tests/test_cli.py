@@ -92,6 +92,20 @@ class StdioTests(unittest.TestCase):
 
 
 class SetupTests(unittest.TestCase):
+    def test_notification_policy_requires_bounded_limit_and_window(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            args = Namespace(config=str(path), state_dir=None)
+            for bad in (None, {"limit": 1}, {"limit": True, "window_seconds": 10},
+                        {"limit": 2, "window_seconds": 0}):
+                path.write_text(json.dumps({"notification_policy": bad}))
+                with self.assertRaisesRegex(BridgeError, "config_invalid"):
+                    load_config(args)
+            policy = {"limit": 5, "window_seconds": 60}
+            path.write_text(json.dumps({"notification_policy": policy}))
+            load_config(args)
+            self.assertEqual(args.notification_policy, policy)
+
     def test_callback_network_options_are_operator_only_and_loopback_only(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.json"

@@ -50,6 +50,23 @@ class CommunityNetworkTests(unittest.TestCase):
                            b"private-body", {"Authorization": "Bearer " + "fixture-token"},
                            timeout=10, max_response=limit, proxy=proxy)
 
+    def test_encrypted_upload_uses_fixed_length_and_restarts_between_attempts(self):
+        from wechat_dot_bridge import media
+        key = bytes(range(16))
+        for size in (1, 16, 65535, 65536, 65537, 256001):
+            raw = b"x" * size
+            upload = media._EncryptedUpload(raw, key)
+            self.assertLessEqual(max(map(len, upload)), 65536)
+            wire = b"".join(upload)
+            self.assertEqual(len(wire), len(upload))
+            self.assertEqual(media.crypt(wire, key, True), raw)
+        with self.network(), patch.object(media, "resolve_addresses", return_value=self.ADDRESSES):
+            media.cdn_request(media.CDN_BASE + "/upload?fixture", upload)
+        headers, body = b"".join(self.tls.sent).split(b"\r\n\r\n", 1)
+        self.assertIn(b"Content-Length: " + str(len(wire)).encode(), headers)
+        self.assertNotIn(b"transfer-encoding", headers.lower())
+        self.assertEqual(body, wire)
+
     def test_chunked_response_has_a_streamed_size_limit(self):
         self.tls.response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n4\r\nefgh\r\n0\r\n\r\n"
         with self.network() as factory, self.assertRaises(net.NetworkFailure) as caught:

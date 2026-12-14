@@ -68,7 +68,7 @@ def load_config(args):
             config = json.loads(path.read_text())
         except (OSError, ValueError):
             raise BridgeError("config_invalid") from None
-        if not isinstance(config, dict) or set(config) - {"state_dir", "callback_hosts", "lock_dir", "callback_proxy", "callback_dns", "media_proxy", "media_dns", "media_policy", "maintenance_policy"}:
+        if not isinstance(config, dict) or set(config) - {"state_dir", "callback_hosts", "lock_dir", "callback_proxy", "callback_dns", "media_proxy", "media_dns", "media_policy", "maintenance_policy", "notification_policy"}:
             raise BridgeError("config_invalid")
     from .maintenance import validate_policy
     args.maintenance_policy = validate_policy(config.get("maintenance_policy", {}))
@@ -81,6 +81,15 @@ def load_config(args):
         if type(value) is not int or not low <= value <= high:
             raise BridgeError("config_invalid")
     args.media_policy = policy
+    notifications = config.get("notification_policy", {})
+    if (not isinstance(notifications, dict) or
+            (notifications and (set(notifications) != {"limit", "window_seconds"}
+                                or type(notifications["limit"]) is not int
+                                or not 1 <= notifications["limit"] <= 10000
+                                or type(notifications["window_seconds"]) is not int
+                                or not 1 <= notifications["window_seconds"] <= 86400))):
+        raise BridgeError("config_invalid")
+    args.notification_policy = notifications
     state = args.state_dir or config.get("state_dir") or str(Path.home() / ".local/share/wechat-dot-bridge")
     hosts = config.get("callback_hosts", [])
     if not isinstance(hosts, list) or len(hosts) > 3:
@@ -270,7 +279,7 @@ def parser():
     commands.add_parser("serve-local", help="Start the local notification HTTP socket without stdio MCP")
     commands.add_parser("status", help="Read redacted local status")
     commands.add_parser("pause", help="Disable WeChat polling and sending")
-    commands.add_parser("subscription-forever", help="Keep the current owner subscription until cancellation; stop the service first")
+    commands.add_parser("subscription-forever", help="Set a nonexpiring default until cancellation or a finite grant; stop the service first")
     commands.add_parser("diagnose", help="Show redacted health and stuck work")
     commands.add_parser("subscriptions", help="List subscription IDs and lifetime, without callback credentials")
     commands.add_parser("queue", help="List unresolved reply IDs and fixed error categories")
@@ -284,6 +293,7 @@ def parser():
     latency = commands.add_parser("latency", help="Show redacted per-message timing stages and tool server durations")
     latency.add_argument("--limit",type=int,default=10)
     latency.add_argument("--message-id")
+    latency.add_argument("--summary", action="store_true", help="Only count, P50 and P95 per phase")
     cancel = commands.add_parser("cancel-subscription", help="Cancel one subscription; stop service first")
     cancel.add_argument("subscription_id")
     retry = commands.add_parser("retry-send", help="Retry an explicitly failed reply; stop service first")
@@ -370,6 +380,7 @@ def main(argv=None):
         else:
             store = Store(state)
             store.media_policy = args.media_policy
+            store.notification_policy = args.notification_policy
             store.maintenance_policy = args.maintenance_policy
             if args.command in ("serve", "serve-local"):
                 runtime_store = store
@@ -378,9 +389,16 @@ def main(argv=None):
                       local_only=args.command == "serve-local")
             else:
                 from .operations import diagnostics, subscriptions, queue
-                from .timing import report
+                from .timing import report, summarize
                 from .maintenance import storage_status
-                result = storage_status(store) if args.command == "storage" else report(store,args.limit,args.message_id) if args.command=="latency" else diagnostics(store) if args.command == "diagnose" else subscriptions(store) if args.command == "subscriptions" else queue(store) if args.command == "queue" else store.get_status()
+                if args.command == "latency":
+                    result = report(store, args.limit, args.message_id)
+                    if args.summary:
+                        result = summarize(result)
+                else:
+                    queries = {"storage": storage_status, "diagnose": diagnostics,
+                               "subscriptions": subscriptions, "queue": queue}
+                    result = queries[args.command](store) if args.command in queries else store.get_status()
                 print(canonical(result))
         return 0
     except BlockingIOError:

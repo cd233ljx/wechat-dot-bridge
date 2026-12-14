@@ -293,14 +293,15 @@ class SDKAdapter:
         thread_started = time.perf_counter()
         try:
             from .timing import record
-            store, mid = self.bridge.store, raw["arguments"]["message_id"]
+            store, args = self.bridge.store, raw["arguments"]
             thread_started_at = store.clock()
             # Commit the pair together so concurrent reads and status queries
             # cannot combine one request's dispatch with another thread entry.
             with store._transaction():
-                record(store, mid, "read_dispatch", at=dispatched_at)
-                record(store, mid, "read_thread_start", at=thread_started_at,
-                       elapsed_ms=round((thread_started - queued_at) * 1000, 3))
+                for mid in dict.fromkeys([args["message_id"], *args.get("additional_message_ids", [])]):
+                    record(store, mid, "read_dispatch", at=dispatched_at)
+                    record(store, mid, "read_thread_start", at=thread_started_at,
+                           elapsed_ms=round((thread_started - queued_at) * 1000, 3))
         except Exception:
             # Diagnostics cannot fail a read or change its returned content.
             pass

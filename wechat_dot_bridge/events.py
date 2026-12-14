@@ -28,7 +28,7 @@ ROTATION_SECONDS = 300
 VERIFICATION_SECONDS = 300
 DEFAULT_TTL_SECONDS = 3600
 # Zero is an internal no-expiration sentinel compatible with existing NOT NULL rows.
-# Explicit ttlMs:null grants this; a local owner policy pins it until cancellation.
+# Explicit ttlMs:null grants this; a local owner policy can default to it when omitted.
 NO_EXPIRATION = 0
 MAX_TTL_SECONDS = 86400
 NETWORK_TIMEOUT = 10
@@ -250,19 +250,18 @@ class Events:
 
     def subscribe(self, params):
         subscription_id, principal, url, secret = self._identity(params, True)
-        with self.store.lock:
-            local_policy = self.store.db.execute(
-                "SELECT value FROM event_metadata WHERE key=?", ("nonexpiring_default:" + subscription_id,)).fetchone()
-        default_ttl = None if local_policy and local_policy[0] == "1" else DEFAULT_TTL_SECONDS * 1000
-        requested = params.get("ttlMs", default_ttl)
-        if requested is not None and (type(requested) is not int or requested <= 0):
-            raise BridgeError("invalid_params")
-        owner_forever = bool(local_policy and local_policy[0] == "1")
-        ttl = None if requested is None or owner_forever else min(MAX_TTL_SECONDS, max(60, requested / 1000))
         with self._network_lock:
             now = self.clock()
             with self.store.lock:
                 self._expire(now)
+                local_policy = self.store.db.execute(
+                    "SELECT value FROM event_metadata WHERE key=?", ("nonexpiring_default:" + subscription_id,)).fetchone()
+                default_ttl = None if local_policy and local_policy[0] == "1" else DEFAULT_TTL_SECONDS * 1000
+                requested = params.get("ttlMs", default_ttl)
+                if requested is not None and (type(requested) is not int or requested <= 0):
+                    raise BridgeError("invalid_params")
+                # Owner policy supplies a default, never extends an explicit grant.
+                ttl = None if requested is None else max(60, min(requested, MAX_TTL_SECONDS * 1000) / 1000)
                 existing = self.store.db.execute("SELECT secret,old_secret,rotate_until,verified_until,status,start_rowid FROM subscriptions WHERE id=?", (subscription_id,)).fetchone()
                 active = self.store.db.execute("SELECT id FROM subscriptions WHERE status='active'").fetchone()
                 if active and active[0] != subscription_id:
@@ -303,19 +302,30 @@ class Events:
                     boundary = current[4] if current else self.store.db.execute("SELECT COALESCE(MAX(rowid),0) FROM messages").fetchone()[0]
                     old_secret = current[0] if continuous and current[0] != secret else (current[1] if continuous else None)
                     rotation = self.clock() + ROTATION_SECONDS if continuous and current[0] != secret else (current[2] if continuous else None)
-                    if current:
-                        self.store.db.execute("""UPDATE deliveries SET status='pending',attempts=0,next_attempt=?,error=NULL
-                            WHERE subscription_id=? AND (status IN ('failed','cancelled','retry') OR
-                            (status='acknowledged' AND ?)) AND message_id IN
-                            (SELECT m.id FROM messages m WHERE NOT EXISTS
-                            (SELECT 1 FROM message_work w WHERE w.message_id=m.id AND w.state='completed'))""", (self.clock(), subscription_id, int(not continuous)))
+                    if current and not continuous:
+                        # Only an inactive subscription can resume an unread inbox.
+                        # Do not reset backoff, revive permanent failures, or
+                        # dispatch work that might have already had side effects.
+                        self.store.db.execute("""UPDATE deliveries SET
+                            status=CASE WHEN status='acknowledged' THEN 'pending' ELSE 'retry' END,
+                            next_attempt=CASE WHEN status='acknowledged' THEN ? ELSE next_attempt END,
+                            attempts=CASE WHEN status='acknowledged' THEN 0 ELSE attempts END,
+                            error=NULL
+                            WHERE subscription_id=? AND (
+                                (status='cancelled' AND error='subscription_inactive') OR status='acknowledged')
+                            AND message_id IN (
+                                SELECT w.message_id FROM message_work w
+                                WHERE w.state='waiting' AND w.read_at IS NULL
+                                AND NOT EXISTS (SELECT 1 FROM replies r WHERE r.message_id=w.message_id)
+                                AND NOT EXISTS (SELECT 1 FROM tool_calls t WHERE t.message_id=w.message_id
+                                    AND t.name='read_weixin_message' AND t.outcome='ok'))""", (self.clock(), subscription_id))
                     self.store.db.execute("""INSERT INTO subscriptions VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
                         ON CONFLICT(id) DO UPDATE SET secret=excluded.secret,old_secret=excluded.old_secret,
                         rotate_until=excluded.rotate_until,expires_at=excluded.expires_at,verified_until=excluded.verified_until,
                         status='active',start_rowid=excluded.start_rowid""",
                         (subscription_id, principal, EVENT_NAME, "{}", url, secret, old_secret, rotation,
                          expires, self.clock() + VERIFICATION_SECONDS, "active", boundary))
-                    if requested is not None and not owner_forever:
+                    if requested is not None:
                         self.store.db.execute("DELETE FROM event_metadata WHERE key=?", ("nonexpiring_default:" + subscription_id,))
                     self._metadata("last_error", "")
                     self._end()
@@ -367,9 +377,12 @@ class Events:
                     self.store.db.execute("""UPDATE deliveries SET status='cancelled',error='reply_committed'
                         WHERE status IN ('pending','retry') AND message_id IN
                         (SELECT message_id FROM message_work WHERE state='completed')""")
+                    # New media belongs to this event. A linked attachment from
+                    # an older quote can still be retrying independently.
                     rows = self.store.db.execute("""SELECT id,created_at FROM messages m WHERE rowid>? AND account=? AND peer=?
                         AND NOT EXISTS (SELECT 1 FROM message_work w WHERE w.message_id=m.id AND w.state='completed')
-                        AND NOT EXISTS (SELECT 1 FROM attachments a WHERE (a.message_id=m.id OR EXISTS(SELECT 1 FROM attachment_links l WHERE l.message_id=m.id AND l.attachment_id=a.id)) AND a.status IN ('pending','downloading'))
+                        AND NOT EXISTS (SELECT 1 FROM attachments a WHERE a.message_id=m.id
+                            AND a.status IN ('pending','downloading'))
                         AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.subscription_id=? AND d.message_id=m.id)
                         ORDER BY rowid LIMIT 100""", (subscription[5], binding["id"], binding["owner"], subscription[0])).fetchall()
                     for message_id, created_at in rows:
@@ -443,6 +456,8 @@ class Events:
                     self._metadata("last_error", error or "")
                     if error == "callback_gone":
                         self.store.db.execute("UPDATE subscriptions SET status='cancelled',secret='',old_secret=NULL WHERE id=?", (subscription[0],))
+                        self.store.db.execute("DELETE FROM event_metadata WHERE key=?",
+                                              ("nonexpiring_default:" + subscription[0],))
                         self._expire(self.clock())
                     self._end()
                 except Exception:

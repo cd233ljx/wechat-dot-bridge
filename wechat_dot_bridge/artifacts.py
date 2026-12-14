@@ -1,10 +1,9 @@
 """Import caller-supplied public HTTPS artifacts without forwarding credentials."""
-import base64
 import hashlib
 from urllib.parse import urlsplit,urljoin
 from .errors import BridgeError
 from .net_transport import NetworkFailure, request, resolve_addresses
-from .media import MAX_MEDIA, MAX_STAGE, safe_name
+from .media import MAX_MEDIA
 
 
 def detect_kind(data,name):
@@ -68,12 +67,6 @@ def download(url):
     raise BridgeError('artifact_redirect_limit')
 
 
-def stage_bytes(store,data,name,kind='auto'):
-    if not data or len(data)>MAX_MEDIA: raise BridgeError('media_too_large')
-    name=safe_name(name)
-    uid='import_'+__import__('secrets').token_hex(16)
-    result=None
-    for offset in range(0,len(data),MAX_STAGE):
-        chunk=data[offset:offset+MAX_STAGE]
-        result=store.stage_attachment(base64.b64encode(chunk).decode(),kind,name,uid,offset,offset+len(chunk)==len(data))
-    return dict(result,sha256=hashlib.sha256(data).hexdigest())
+def stage_bytes(store, data, name, kind="auto"):
+    result = store.stage_import(data, kind, name)
+    return dict(result, sha256=hashlib.sha256(data).hexdigest())

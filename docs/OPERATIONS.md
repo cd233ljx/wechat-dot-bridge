@@ -12,7 +12,9 @@ wechat-dot-bridge --config CONFIG subscriptions
 wechat-dot-bridge --config CONFIG queue
 ```
 
-`diagnose` 返回消息 ID、固定错误类别和等待时长，并报告容量告警。`storage` 只返回数据库 / 附件字节、可复用空间、磁盘可用字节、各表计数与固定告警，不含路径、正文、绑定、回调 URL 或密钥。`subscriptions` 返回不含回调地址和密钥的订阅 ID、状态与期限。`queue` 返回尚未解决的回复 ID，不含正文。
+`diagnose` 返回消息 ID、固定错误类别和等待时长，并报告容量告警。`storage` 只返回数据库 / 附件字节、可复用空间、磁盘可用字节、各表计数与固定告警，不含路径、正文、绑定、回调 URL 或密钥。`subscriptions` 返回不含回调地址和密钥的订阅 ID、状态与期限。`queue` 返回未解决的回复和通知 ID，不含正文。
+
+`diagnose` 的 `channel_ready` 表示本机账号启用、状态就绪且暂无通道错误，`subscription_active` 表示存在有效订阅。两者均不证明手机收到消息。总的 `healthy` 还会受历史待办与未解决发送影响。通知统计见[本机通知](NOTIFICATIONS.md#诊断与限额)。`event_delivery_failed` 表示未完成来信仍有失败事件，使用[待办恢复](DOT_SETUP.md#中断后的恢复)核对。
 
 来信超过五分钟未处理、且 dot 没有报告有效处理进度时，仅在诊断中记录等待状态，不自动发送微信提示：桥接无法观察 dot 的完整运行生命周期，等待或进度租期到期不能证明任务失败。已明确失败的回复仍可触发一次“桥接状态”提示；`rate_limited` 不追加通知，`uncertain` 不自动提醒或重发。一条来信最多一次提示，跨重启去重；每轮最多入队一条。不清空待处理来信，也不因另一条来信收到回复就把旧文件任务标为完成。
 
@@ -118,6 +120,8 @@ wechat-dot-bridge --config CONFIG backup-managed /PRIVATE/bridge-backups --keep 
 备份不会自动定时创建。恢复时由操作者在私人目录选定快照，并使用上面的 `restore-backup` 流程；生产与恢复实例不能同时收信。
 
 ## 分段延迟测量
+
+`wechat-dot-bridge --config CONFIG latency --limit 100 --summary` 只输出各阶段样本数、中位数和 P95（毫秒，P95 按向上取整的排名）。缺失时间不参与统计。首次受理可能是进度或一个分段，`receive_to_final_accept` 只统计该来信作为主消息的第一条完整受理的最终回复，要求每段均有接口受理时间。启用 `wait_ms` 时回复工具耗时包含等待，与发送阶段会重叠。
 
 `wechat-dot-bridge --config CONFIG latency --limit 10` 或追加
 `--message-id MESSAGE_ID`，只输出关联 ID、时间和状态，不输出正文、凭据或回调 URL。

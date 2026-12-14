@@ -50,6 +50,9 @@ class MCPServer:
         from jsonschema import Draft202012Validator
         if not Draft202012Validator(schema).is_valid(arguments):
             raise BridgeError("invalid_params")
+        if name == "import_weixin_attachment":
+            if ("file" in arguments) == ("url" in arguments) or ("url" in arguments and "name" not in arguments):
+                raise BridgeError("invalid_params")
         if "text" in arguments:
             text = arguments["text"]
             try:
@@ -80,9 +83,38 @@ class MCPServer:
             raise
         finally:
             try:
-                self.store.record_tool_call(name,mid,outcome,started_at=started_at,elapsed_ms=round((time.perf_counter()-start)*1000,3))
+                elapsed = round((time.perf_counter()-start)*1000, 3)
+                self.store.record_tool_call(name, mid, outcome, started_at=started_at, elapsed_ms=elapsed)
+                if name == "read_weixin_message" and outcome == "ok":
+                    for other in args.get("additional_message_ids", []):
+                        self.store.record_tool_call(name, other, outcome, started_at=started_at, elapsed_ms=elapsed)
             except Exception:
                 pass
+
+    def _image_previews(self, messages):
+        from .media import image_preview
+        previews = []
+        remaining = 768 * 1024
+        attempted = 0
+        for message in messages:
+            for attachment in message["attachments"]:
+                if attachment["kind"] != "image" or attachment["status"] != "ready":
+                    continue
+                if len(previews) >= 4 or attempted >= 8:
+                    return previews
+                attempted += 1
+                try:
+                    data = self.store.read_attachment(attachment["attachment_id"])["data"]
+                    encoded = base64.b64encode(image_preview(data)).decode()
+                except BridgeError:
+                    # A stale quoted image must not hide the current message.
+                    attachment["preview_error"] = "preview_unavailable"
+                    continue
+                if len(encoded) <= remaining or (not previews and len(messages) == 1):
+                    attachment["preview_index"] = len(previews)
+                    previews.append({"type": "image", "mimeType": "image/jpeg", "data": encoded})
+                    remaining -= len(encoded)
+        return previews
 
     def _dispatch_call(self, params):
         if set(params) - {"name", "arguments", "_meta"}:
@@ -104,11 +136,11 @@ class MCPServer:
                 if not self.store.get_binding():
                     raise BridgeError("binding_required")
                 if name == "import_weixin_attachment":
-                    from .artifacts import download,stage_bytes
-                    kind=arguments.get("kind","auto")
-                    if kind not in ("auto","image","file","video","voice") or not isinstance(arguments["name"],str) or len(arguments["name"])>128:
-                        raise BridgeError("invalid_params")
-                    value=stage_bytes(self.store,download(arguments["url"]),arguments["name"],kind)
+                    from .artifacts import download, stage_bytes
+                    file = arguments.get("file", {})
+                    url = file.get("download_url") or arguments["url"]
+                    filename = arguments.get("name") or file.get("file_name") or "attachment.bin"
+                    value = stage_bytes(self.store, download(url), filename, arguments.get("kind", "auto"))
                 elif name == "report_weixin_progress":
                     value = self.store.report_progress(arguments["message_id"],arguments["active"],
                         **{k:arguments[k] for k in (*WORK_ARGUMENTS, 'completed') if k in arguments})
@@ -121,16 +153,18 @@ class MCPServer:
                     value = self.store.retry_attachment(arguments["attachment_id"]) if arguments.get("attachment_id") else self.store.retry_reply(arguments["reply_id"])
                     self._wake("media" if arguments.get("attachment_id") else "send")
                 elif name == "read_weixin_message":
-                    value = self.store.read_message(arguments["message_id"])
+                    mid = arguments["message_id"]
+                    others = arguments.get("additional_message_ids", [])
+                    messages = (self.store.read_messages([mid, *others]) if others
+                                else [self.store.read_message(mid)])
                     if self.typing is not None:
-                        self.typing.sync(arguments["message_id"])
+                        for item in messages:
+                            self.typing.sync(item["message_id"])
                     self._wake("typing")
-                    for attachment in value["attachments"]:
-                        if attachment["kind"] == "image" and attachment["status"] == "ready":
-                            from .media import image_preview
-                            data = self.store.read_attachment(attachment["attachment_id"])["data"]
-                            extra_content.append({"type": "image", "mimeType": "image/jpeg", "data": base64.b64encode(image_preview(data)).decode()})
-                            break
+                    extra_content = self._image_previews(messages)
+                    value = messages[0]
+                    if others:
+                        value["additional_messages"] = messages[1:]
                 elif name == "read_weixin_attachment":
                     from .attachment_content import read_content
                     value, extra_content = read_content(self.store, arguments)
@@ -149,20 +183,25 @@ class MCPServer:
                     else:
                         encoded = arguments["data_base64"]
                     value = self.store.stage_attachment(encoded, arguments["kind"], arguments["name"], arguments.get("upload_id"), arguments.get("offset", 0), arguments.get("final", True))
-                elif name == "reply_weixin_attachment":
-                    value = self.store.queue_reply(arguments["message_id"], arguments.get("text", ""), arguments.get("reply_key"), arguments["attachment_id"], final=arguments.get("final",True), **{k:arguments[k] for k in WORK_ARGUMENTS if k in arguments})
+                elif name in ("reply_weixin_attachment", "reply_weixin_message"):
+                    mid = arguments["message_id"]
+                    value = self.store.queue_reply(
+                        mid, arguments.get("text", ""), arguments.get("reply_key"),
+                        attachment_id=arguments.get("attachment_id"), final=arguments.get("final", True),
+                        **{k: arguments[k] for k in WORK_ARGUMENTS if k in arguments})
                     if self.typing is not None:
-                        self.typing.sync(arguments["message_id"])
+                        self.typing.sync(mid)
                     self._wake("send", "typing")
-                elif name == "reply_weixin_message":
-                    value = self.store.queue_reply(arguments["message_id"], arguments["text"], arguments.get("reply_key"), final=arguments.get("final",True), **{k:arguments[k] for k in WORK_ARGUMENTS if k in arguments})
-                    if self.typing is not None:
-                        self.typing.sync(arguments["message_id"])
-                    self._wake("send", "typing")
+                    if arguments.get("wait_ms") and value["status"] in ("queued", "sending"):
+                        try:
+                            value = self.store.wait_send_status(mid, value["reply_id"], arguments["wait_ms"])
+                        except BridgeError:
+                            # The submission already committed. Preserve the original receipt.
+                            pass
                 elif name == "get_weixin_send_status":
                     value = self.store.send_status(arguments["message_id"], arguments.get("reply_id"))
                 else:
-                    value = {"messages": self.store.list_pending(arguments.get("limit", 20))}
+                    value = self.store.pending_page(**arguments)
         except BridgeError as error:
             value = {"error": self._safe_reason(error.code)}
             return {"content": [{"type": "text", "text": json.dumps(value)}], "structuredContent": value, "isError": True}

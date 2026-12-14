@@ -19,7 +19,7 @@
 | 附件分块暂存 | 1 MiB / 调用，持久 offset、重复块幂等、跨重启续传 | 本地测试通过 |
 | 媒体错误恢复 | 下载瞬态错误重试、明确失败仍通知 dot，重启恢复 | 本地测试通过 |
 | 发送限流 / 不确定状态 | 发送接口 `ret=-2` 不依赖文案识别限流；不自动重放可能已发送的内容 | 本地测试通过 |
-| 不过期订阅 | 本地本人策略、显式 ttlMs:null、取消与刷新 | 当前唯一订阅已启用 |
+| 不过期订阅 | 本机默认策略、显式 ttlMs:null、有限续订与取消 | 当前唯一订阅已启用 |
 | 私有部署 | 官方 Tunnel、单实例锁、systemd、脱敏状态 | 本机部署已验证 |
 
 ## 不混入的 Agent 功能
@@ -45,4 +45,4 @@
 
 ## 运维与文件导入补齐
 
-新增 `import_weixin_attachment`（公开 HTTPS → 附件，20 MiB），stage 的 `kind:auto`，待处理超时及失败提示，管理 CLI、备份恢复及本地发布检查。详细操作见 [OPERATIONS](OPERATIONS.md)，干净安装见 [INSTALL](INSTALL.md)，手机验收见 [ACCEPTANCE](ACCEPTANCE.md)。本地公共 HTTPS 下载已验证，不代表原 dot 已能提供其生成文件的外部链接。
+支持 `import_weixin_attachment`（ChatGPT 文件对象或公开 HTTPS → 附件，20 MiB），stage 的 `kind:auto`，待处理超时及失败提示，管理 CLI、备份恢复及本地发布检查。详细操作见 [OPERATIONS](OPERATIONS.md)，干净安装见 [INSTALL](INSTALL.md)，手机验收见 [ACCEPTANCE](ACCEPTANCE.md)。本地公共 HTTPS 下载已验证，不代表原 dot 已能提供其生成文件的外部链接。

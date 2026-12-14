@@ -87,6 +87,7 @@ class Store(AttachmentStore, WorkStore, NotificationStore):
         self.state_dir = self.directory
         self.clock = clock
         self.lock = threading.RLock()
+        self._send_changed = threading.Condition(self.lock)
         self._closed = False
         database = _private_database_file(self.directory)
         try:
@@ -395,12 +396,32 @@ class Store(AttachmentStore, WorkStore, NotificationStore):
                             (binding["id"],binding["owner"],source_id,reply["text"],attachment["id"] if attachment else None))
 
     def read_message(self, message_id):
+        return self.read_messages([message_id])[0]
+
+    def read_messages(self, message_ids):
+        """One transaction for explicit reads. Grouping remains a separate decision."""
+        if (not isinstance(message_ids, list) or not 1 <= len(message_ids) <= 8
+                or not all(isinstance(mid, str) for mid in message_ids)
+                or len(set(message_ids)) != len(message_ids)):
+            raise BridgeError("invalid_processing_messages")
         with self._transaction():
-            message = self._message(message_id, self._binding())
-            work = self._start_work(message_id)
-            return {"processing": work, "message_id": message["id"], "text": message["text"], "created_at": message["created_at"],
-                    "attachments": self.attachment_metadata(message_id),
-                    "quotes":[dict(has_reference_id=bool(r["has_reference_id"]),status=r["status"],resolved_message_id=r["resolved_message_id"],shape=json.loads(r["shape"])) for r in self.db.execute("SELECT has_reference_id,status,resolved_message_id,shape FROM message_quotes WHERE message_id=? ORDER BY position",(message_id,))]}
+            binding = self._binding()
+            values = []
+            for mid in message_ids:
+                message = self._message(mid, binding)
+                quotes = self.db.execute("""SELECT has_reference_id,status,resolved_message_id,shape
+                    FROM message_quotes WHERE message_id=? ORDER BY position""", (mid,))
+                values.append({
+                    "processing": self._start_work(mid), "message_id": mid,
+                    "text": message["text"], "created_at": message["created_at"],
+                    "attachments": self.attachment_metadata(mid),
+                    "quotes": [dict(has_reference_id=bool(r["has_reference_id"]), status=r["status"],
+                                    resolved_message_id=r["resolved_message_id"], shape=json.loads(r["shape"]))
+                               for r in quotes],
+                })
+            if len(values) > 1 and len(json.dumps(values, ensure_ascii=False).encode()) > 512 * 1024:
+                raise BridgeError("read_batch_too_large")
+            return values
 
     def _waiting_typing_ids(self, message_ids, *, created_since=None):
         """Validate bounded in-memory waiting candidates without reading text."""
@@ -443,15 +464,38 @@ class Store(AttachmentStore, WorkStore, NotificationStore):
             return binding, context["context_token"], selected
 
     def list_pending(self, limit=20):
+        return self.pending_page(limit)["messages"]
+
+    def pending_page(self, limit=20, after_id=None, state=None):
         if type(limit) is not int or not 1 <= limit <= 100:
             raise BridgeError("invalid_limit")
+        if state not in (None, "waiting", "active", "interrupted", "failed"):
+            raise BridgeError("invalid_processing_state")
         with self.lock:
             binding = self._binding()
-            rows = self.db.execute(
-                "SELECT m.id,m.created_at FROM messages m JOIN message_work w ON w.message_id=m.id "
-                "WHERE account=? AND peer=? AND w.state!='completed' "
-                "ORDER BY m.created_at,m.rowid LIMIT ?", (binding["id"], binding["owner"], limit)).fetchall()
-            return [{"message_id": row["id"], "created_at": row["created_at"]} for row in rows]
+            scope = (binding["id"], binding["owner"])
+            # A completed item can still serve as a cursor after the previous
+            # page has been handled. Use rowid to break equal timestamps.
+            anchor = (-1, 0)
+            if after_id is not None:
+                anchor = self.db.execute("""SELECT created_at,rowid FROM messages
+                    WHERE id=? AND account=? AND peer=?""", (after_id, *scope)).fetchone()
+                if anchor is None:
+                    raise BridgeError("invalid_pending_cursor")
+            rows = self.db.execute("""WITH pending AS (
+                SELECT m.id AS message_id,m.created_at,m.rowid AS seq,
+                    CASE WHEN w.state='active' AND COALESCE(w.lease_until,0)<=?
+                         THEN 'interrupted' ELSE w.state END AS state
+                FROM messages m JOIN message_work w ON w.message_id=m.id
+                WHERE m.account=? AND m.peer=? AND w.state!='completed'
+                AND (m.created_at,m.rowid)>(?,?))
+                SELECT message_id,created_at,state FROM pending WHERE (? IS NULL OR state=?)
+                ORDER BY created_at,seq LIMIT ?""",
+                (self.clock(), *scope, *anchor, state, state, limit + 1)).fetchall()
+            page = {"messages": [dict(r) for r in rows[:limit]]}
+            if len(rows) > limit:
+                page["next_after_id"] = rows[limit-1]["message_id"]
+            return page
 
     def queue_reply(self, message_id, text, reply_key=None, attachment_id=None, final=True, notice=False, *, message_ids=None, processing_id=None, revision=None):
         if type(final) is not bool:
@@ -528,6 +572,16 @@ class Store(AttachmentStore, WorkStore, NotificationStore):
                 result["error"] = _safe_error(reply["error"])
             return result
 
+    def wait_send_status(self, message_id, reply_id, wait_ms):
+        """Bounded observation of this reply only. Never reserve or retry a send."""
+        def settled():
+            result = self.send_status(message_id, reply_id)
+            return result if result["status"] not in ("queued", "sending") else None
+
+        with self._send_changed:
+            return (self._send_changed.wait_for(settled, timeout=wait_ms / 1000)
+                    or self.send_status(message_id, reply_id))
+
     def claim_send(self):
         with self._transaction():
             binding = self.db.execute("SELECT * FROM binding LIMIT 1").fetchone()
@@ -541,12 +595,14 @@ class Store(AttachmentStore, WorkStore, NotificationStore):
                 return self._claim_notification(binding)
             if row["attempts"] >= 3:
                 self.db.execute("UPDATE replies SET status='failed',error='retry_limit' WHERE client_id=?", (row["client_id"],))
+                self._send_changed.notify_all()
                 return None
             context = self._latest_context(binding)
             if context is None:
                 self.db.execute(
                     "UPDATE replies SET status='context_required',error='fresh_context_required' WHERE client_id=?",
                     (row["client_id"],))
+                self._send_changed.notify_all()
                 return None
             self.db.execute(
                 "UPDATE replies SET status='sending',error=NULL,context_id=?,attempts=attempts+1 WHERE client_id=?",
@@ -599,6 +655,9 @@ class Store(AttachmentStore, WorkStore, NotificationStore):
                         status = "queued"
                         self.db.execute("UPDATE replies SET attempts=0 WHERE client_id=?", (reply["client_id"],))
             self.db.execute("UPDATE replies SET status=?,error=? WHERE client_id=?", (status, diagnostic, reply["client_id"]))
+            # Waiters reacquire the shared lock only after transaction exit.
+            if status != "queued":
+                self._send_changed.notify_all()
             if status == "accepted" and not self.db.execute("SELECT is_notice FROM replies WHERE client_id=?", (reply["client_id"],)).fetchone()[0]:
                 self.db.execute("UPDATE messages SET state='replied' WHERE id=?", (message_id,))
             if status == "auth_required":

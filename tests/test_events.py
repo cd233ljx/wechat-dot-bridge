@@ -77,6 +77,25 @@ class EventTests(unittest.TestCase):
         self.assertTrue(self.events.deliver_once())
         self.assertEqual(json.loads(self.callback.calls[-1][1])["data"]["message_id"], mid)
 
+    def test_linked_quote_download_does_not_delay_new_message(self):
+        self.events.subscribe(self.params)
+        self.store.ingest("fixture-account", [
+            {"source_id": "message:21", "peer": "fixture-owner", "text": "old",
+             "created_at": self.clock(), "context_token": "fixture-context",
+             "attachments": [{"kind": "file", "name": "test.bin", "url": "fixture"}]},
+            {"source_id": "message:22", "peer": "fixture-owner", "text": "new",
+             "created_at": self.clock(), "context_token": "fixture-context",
+             "quotes": [{"source_id": "21"}]}], "cursor")
+        first, second = self.store.list_pending()
+        self.assertTrue(self.events.deliver_once())
+        self.assertEqual(json.loads(self.callback.calls[-1][1])["data"], {"message_id": second["message_id"]})
+        linked = self.store.attachment_metadata(second["message_id"])[0]
+        self.assertEqual((linked["source"], linked["status"]), ("linked", "pending"))
+        self.assertFalse(self.events.deliver_once())
+        self.store.finish_attachment(linked["attachment_id"], b"fixture")
+        self.assertTrue(self.events.deliver_once())
+        self.assertEqual(json.loads(self.callback.calls[-1][1])["data"], {"message_id": first["message_id"]})
+
     def test_first_attempts_preserve_ingest_order_for_equal_timestamps(self):
         self.events.subscribe(self.params)
         expected = [self.ingest(str(index)) for index in range(1, 11)]
@@ -202,7 +221,7 @@ class EventTests(unittest.TestCase):
         self.events.deliver_once()
         self.assertEqual(len(self.callback.calls[-1][2]["webhook-signature"].split()), 1)
 
-    def test_bounded_retry_stable_event_fresh_signature_and_explicit_recovery(self):
+    def test_bounded_retry_stable_event_fresh_signature_and_no_budget_reset(self):
         self.events.subscribe(self.params)
         self.ingest()
         self.callback.status = 503
@@ -217,7 +236,33 @@ class EventTests(unittest.TestCase):
         self.assertEqual(self.events.status()["last_error"], "retry_exhausted")
         self.callback.status = 200
         self.events.subscribe(self.params)
+        self.assertFalse(self.events.deliver_once())
+        self.assertEqual(len(self.store.list_pending()), 1)
+
+    def test_refresh_preserves_backoff_even_after_cancellation(self):
+        self.events.subscribe(self.params)
+        self.ingest()
+        self.callback.status = 503
+        self.events.deliver_once()
+        self.events.subscribe(self.params)
+        self.assertFalse(self.events.deliver_once())
+        self.unsubscribe()
+        self.events.subscribe(self.params)
+        self.assertFalse(self.events.deliver_once())
+        self.clock.now += 3
         self.assertTrue(self.events.deliver_once())
+        self.assertEqual(self.store.db.execute("SELECT attempts FROM deliveries").fetchone()[0], 2)
+
+    def test_resubscription_does_not_replay_started_work(self):
+        self.events.subscribe(self.params)
+        mid = self.ingest()
+        self.events.deliver_once()
+        self.store.read_message(mid)
+        self.store.recover_inflight()
+        self.unsubscribe()
+        self.events.subscribe(self.params)
+        self.assertFalse(self.events.deliver_once())
+        self.assertEqual(self.store.list_pending()[0]["message_id"], mid)
 
     def test_expiry_and_cancel_recover_same_identity_without_protocol_cursor(self):
         self.params["ttlMs"] = 60000
@@ -281,15 +326,14 @@ class EventTests(unittest.TestCase):
         self.unsubscribe()
         self.assertIsNotNone(self.events.subscribe(self.params)["refreshBefore"])
 
-    def test_local_owner_policy_pins_lifetime_across_finite_refresh(self):
+    def test_finite_refresh_overrides_and_clears_local_default(self):
         self.events.subscribe(self.params)
         self.events.set_current_subscription_nonexpiring()
         self.params["ttlMs"] = 60000
-        self.assertIsNone(self.events.subscribe(self.params)["refreshBefore"])
+        self.assertIsNotNone(self.events.subscribe(self.params)["refreshBefore"])
         self.clock.now += 61
-        self.assertEqual(self.events.status()["active_subscriptions"], 1)
-        self.assertIsNone(self.events.subscribe(self.params)["refreshBefore"])
-        self.unsubscribe()
+        self.assertEqual(self.events.status()["active_subscriptions"], 0)
+        del self.params["ttlMs"]
         self.assertIsNotNone(self.events.subscribe(self.params)["refreshBefore"])
 
     def test_omitted_ttl_keeps_finite_default(self):
@@ -330,6 +374,15 @@ class EventTests(unittest.TestCase):
         self.events.deliver_once()
         self.assertEqual(self.events.status()["active_subscriptions"], 0)
         self.assertFalse(self.events.deliver_once())
+        self.callback.status = 200
+        self.events.subscribe(self.params)
+        self.assertFalse(self.events.deliver_once())
+        self.assertEqual(self.events.status()["deliveries"]["failed"], 2)
+        self.assertIn({"code": "event_delivery_failed", "count": 2},
+                      self.store.get_status()["diagnostics"]["issues"])
+        mid = self.ingest("3")
+        self.assertTrue(self.events.deliver_once())
+        self.assertEqual(json.loads(self.callback.calls[-1][1])["data"]["message_id"], mid)
 
     def test_http_408_is_transient(self):
         self.events.subscribe(self.params)

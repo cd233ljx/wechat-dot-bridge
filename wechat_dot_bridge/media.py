@@ -62,18 +62,37 @@ def key_bytes(value, hexadecimal=False):
         raise BridgeError("media_key_invalid") from None
 
 
+class _EncryptedUpload:
+    """Repeatable HTTPCore request body with a known PKCS7 wire length."""
+
+    def __init__(self, data, key):
+        self.data = data
+        self.key = key
+
+    def __len__(self):
+        return (len(self.data) // 16 + 1) * 16
+
+    def __iter__(self):
+        # Every CDN retry starts at byte zero with the same file key.
+        worker = Cipher(algorithms.AES(self.key), modes.ECB()).encryptor()
+        pad = padding.PKCS7(128).padder()
+        chunk_size = 64 * 1024
+        for offset in range(0, len(self.data), chunk_size):
+            chunk = self.data[offset:offset + chunk_size]
+            block = worker.update(pad.update(chunk))
+            if block:
+                yield block
+        yield worker.update(pad.finalize()) + worker.finalize()
+
+
 def crypt(data, key, decrypt=False):
     try:
-        cipher = Cipher(algorithms.AES(key), modes.ECB())
         if decrypt:
-            worker = cipher.decryptor()
+            worker = Cipher(algorithms.AES(key), modes.ECB()).decryptor()
             unpad = padding.PKCS7(128).unpadder()
             plain = worker.update(data) + worker.finalize()
             return unpad.update(plain) + unpad.finalize()
-        pad = padding.PKCS7(128).padder()
-        padded = pad.update(data) + pad.finalize()
-        worker = cipher.encryptor()
-        return worker.update(padded) + worker.finalize()
+        return b"".join(_EncryptedUpload(data, key))
     except ValueError:
         raise BridgeError("media_decryption_failed") from None
 
@@ -99,9 +118,12 @@ def cdn_request(url, data=None):
     try:
         addresses = resolve_addresses(CDN_HOST, dns=NETWORK_DNS, proxy=NETWORK_PROXY)
         limit = MAX_MEDIA + 16 if data is None else 65536
+        headers = {"Content-Type": "application/octet-stream"}
+        if data is not None:
+            headers["Content-Length"] = str(len(data))
         response = request(CDN_HOST, addresses, "POST" if data is not None else "GET",
                            p.path + ("?" + p.query if p.query else ""), data,
-                           {"Content-Type": "application/octet-stream"}, timeout=30,
+                           headers, timeout=30,
                            max_response=limit, proxy=NETWORK_PROXY, body_statuses={200})
         if response.status != 200:
             raise BridgeError("media_http_rejected" if 400 <= response.status < 500 else "media_http_error")
@@ -183,7 +205,7 @@ def upload_item(client, binding, attachment):
             else:
                 kind = "file"
     key, filekey = secrets.token_bytes(16), secrets.token_hex(16)
-    encrypted = crypt(data, key)
+    encrypted = _EncryptedUpload(data, key)
     result = client._post(binding, "/ilink/bot/getuploadurl", {
         "filekey": filekey, "media_type": {"image": 1, "video": 2, "file": 3, "voice": 3}[kind],
         "to_user_id": binding["owner"], "rawsize": len(data),

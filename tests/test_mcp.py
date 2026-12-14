@@ -1,7 +1,10 @@
 import base64
 import json
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
+import threading
 import unittest
+from unittest.mock import patch
 
 from wechat_dot_bridge.events import Events
 from wechat_dot_bridge.mcp import MCPServer, PROTOCOL
@@ -66,6 +69,76 @@ class MCPTests(unittest.TestCase):
         params["text"] = "Changed reply"
         self.assertTrue(self.call("reply_weixin_message", params)["result"]["isError"])
         self.assertEqual(self.call("list_pending_weixin_messages")["result"]["structuredContent"], {"messages": []})
+
+    def test_pending_pages_and_explicit_batch_are_transactional(self):
+        first = self.bind()
+        self.store.ingest("fixture-account", [
+            {"source_id": str(i), "peer": "fixture-owner", "text": "Message %d" % i,
+             "created_at": 1800000000} for i in range(2, 104)], "cursor")
+        page = self.call("list_pending_weixin_messages", {"limit": 100})["result"]["structuredContent"]
+        self.assertEqual(len(page["messages"]), 100)
+        anchor = page["next_after_id"]
+        self.store.queue_reply(anchor, "done")
+        tail = self.call("list_pending_weixin_messages", {"after_id": anchor})["result"]["structuredContent"]
+        self.assertEqual(len(tail["messages"]), 3)
+        self.assertNotIn("next_after_id", tail)
+        second = page["messages"][1]["message_id"]
+        for other in ("unknown", first):
+            bad = self.call("read_weixin_message", {"message_id": first, "additional_message_ids": [other]})
+            self.assertTrue(bad["result"]["isError"])
+            self.assertEqual(self.store.work_status(first)["state"], "waiting")
+        read = self.call("read_weixin_message", {"message_id": first, "additional_message_ids": [second]})
+        items = read["result"]["structuredContent"]
+        self.assertEqual(items["additional_messages"][0]["text"], "Message 2")
+        self.assertEqual(self.store.work_members(first), [first])
+        self.assertEqual(len(self.store.pending_page(state="active")["messages"]), 2)
+        self.store.clock = lambda: items["processing"]["expires_at"] + 1
+        self.assertEqual(len(self.store.pending_page(state="interrupted")["messages"]), 2)
+        self.assertEqual(self.store.pending_page(state="active")["messages"], [])
+
+    def test_native_file_metadata_import_and_legacy_url(self):
+        self.bind()
+        tools = self.request("tools/list")["result"]["tools"]
+        tool = next(t for t in tools if t["name"] == "import_weixin_attachment")
+        self.assertEqual(tool["_meta"]["openai/fileParams"], ["file"])
+        schema = tool["inputSchema"]["properties"]["file"]
+        self.assertEqual(set(schema["required"]), {"file_id", "download_url"})
+        self.assertEqual(set(schema["properties"]), {"file_id", "download_url", "mime_type", "file_name"})
+        url = "https://example.com/file?private-query"
+        file = {"file_id": "private-file-id", "download_url": url, "file_name": "sample.txt"}
+        with patch("wechat_dot_bridge.artifacts.download", return_value=b"fixture") as download:
+            for invalid in ({"file": file, "url": url}, {}, {"file": {"download_url": url}}, {"url": url}):
+                self.assertEqual(self.call(tool["name"], invalid)["error"]["code"], -32602)
+            download.assert_not_called()
+            result = self.call(tool["name"], {"file": file})["result"]["structuredContent"]
+            legacy = self.call(tool["name"], {"url": url, "name": "sample.txt"})["result"]["structuredContent"]
+            self.assertEqual(result, legacy)
+            self.assertEqual(result["size"], 7)
+            self.assertEqual(download.call_count, 2)
+        self.assertIsNone(self.store.claim_send())
+        persisted = " ".join(self.store.db.iterdump())
+        for private in ("private-query", "private-file-id"):
+            self.assertNotIn(private, json.dumps(result))
+            self.assertNotIn(private, persisted)
+
+    def test_reply_wait_releases_store_lock_and_never_replays_a_send(self):
+        mid = self.bind()
+        args = {"message_id": mid, "text": "fixture", "wait_ms": 1, "reply_key": "answer"}
+        initial = self.call("reply_weixin_message", args)["result"]["structuredContent"]
+        self.assertEqual(initial["status"], "queued")
+        ready = threading.Event()
+        self.server.wake_workers = lambda *names: ready.set()
+        args["wait_ms"] = 2000
+        with ThreadPoolExecutor(1) as pool:
+            waiting = pool.submit(self.call, "reply_weixin_message", args)
+            self.assertTrue(ready.wait(1))
+            claim = self.store.claim_send()
+            self.assertEqual(claim["reply_id"], initial["reply_id"])
+            self.store.finish_send(mid, "uncertain", "network_timeout", reply_id=claim["reply_id"])
+            result = waiting.result(timeout=1)["result"]["structuredContent"]
+            self.assertEqual(result["status"], "uncertain")
+        self.assertEqual(result, self.call("reply_weixin_message", args)["result"]["structuredContent"])
+        self.assertIsNone(self.store.claim_send())
 
     def test_no_send_without_original_message_and_no_owner_override(self):
         self.bind()

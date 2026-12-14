@@ -51,6 +51,30 @@ class MediaTests(unittest.TestCase):
         return self.server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                                    "params": {"name": name, "arguments": args}})["result"]
 
+    def test_failed_attachment_and_broken_preview_do_not_hide_ready_images(self):
+        normalized = {"source_id": "album", "peer": "fixture-owner", "text": "album",
+                      "created_at": 100, "attachments": [
+                          {"kind": "image", "url": str(i), "name": str(i)} for i in range(4)]}
+        self.store.ingest("fixture-account", [normalized], "cursor")
+        mid = self.store.list_pending()[0]["message_id"]
+        ids = [a["attachment_id"] for a in self.store.attachment_metadata(mid)]
+        self.store.fail_attachment(ids[0], "media_decryption_failed")
+        for aid in ids[1:]:
+            self.store.finish_attachment(aid, self.data)
+        original = self.store.read_attachment
+        def preview(aid):
+            if aid == ids[1]:
+                raise BridgeError("attachment_expired")
+            return original(aid)
+        with patch.object(self.store, "read_attachment", side_effect=preview):
+            result = self.server._call({"name": "read_weixin_message", "arguments": {"message_id": mid}})
+        self.assertFalse(result["isError"])
+        attachments = result["structuredContent"]["attachments"]
+        self.assertEqual(attachments[0]["status"], "failed")
+        self.assertIn("preview_error", attachments[1])
+        self.assertEqual([a["preview_index"] for a in attachments[2:]], [0, 1])
+        self.assertEqual([item["type"] for item in result["content"]], ["text", "image", "image"])
+
     def test_aes_known_vector_and_both_key_encodings(self):
         key = bytes.fromhex("2b7e151628aed2a6abf7158809cf4f3c")
         plain = bytes.fromhex("6bc1bee22e409f96e93d7e117393172a")
@@ -135,7 +159,7 @@ class MediaTests(unittest.TestCase):
         uploads = []
 
         def cdn(url, data=None):
-            uploads.append(data)
+            uploads.append(b''.join(data))
             return b"", "fixture-download"
 
         with patch("wechat_dot_bridge.media.cdn_request", side_effect=cdn):

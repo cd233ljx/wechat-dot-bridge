@@ -58,6 +58,7 @@ def application(store, wake):
 def failure(exc):
     codes = {"invalid_key": 400, "invalid_notification": 400, "key_conflict": 409,
              "unknown_notification": 404, "notification_expired": 410, "send_queue_full": 429,
+             "notification_budget_exceeded": 429,
              "not_bound": 503, "account_disabled": 503, "fresh_context_required": 409,
              "database_unavailable": 503}
     if exc.code in codes:

@@ -33,3 +33,9 @@ curl --unix-socket "$WDB_STATE/notify.sock" "http://localhost/v1/notifications/$
 `accepted` 表示微信上游受理了全部分段，手机是否显示需另行确认。`expired` 表示剩余内容已过期。`uncertain` 表示发送结果不明，服务不会自动重发。通过 `queue` 可找回记录；核对手机后停止服务，用 `resolve-send ID --outcome delivered` 或 `not-delivered` 标记当前分段。若尚有后续分段，结果为 `partial`，后续分段不会补发。
 
 缺少上下文返回 409，未绑定或暂停返回 503，通知队列已满返回 429。正文、签名凭据与微信身份均无需出现在 URL 或访问日志中。停止服务即关闭 socket，队列与接收上下文保存在私有 SQLite 中。升级到数据库版本 10 前按[运维说明](OPERATIONS.md)备份。
+
+## 诊断与限额
+
+`diagnose` 的 `notifications` 和 `status` 的 `diagnostics.notifications` 给出当前绑定的累计状态、最近 24 小时按提交时间统计的状态与固定错误类别、最早排队时长。近期失败、过期、等待过久会触发问题项，uncertain 和 partial 持续提示。通道轮询成功不会清除记录。202 后按 ID 查询终态，重复提交相同键不会重发失败记录。调用端可合并高频进度，保留开始、失败、完成三个独立事件。
+
+聊天回复优先。主动通知之间先完成已经开始的分段，再按最早截止时间和提交顺序处理。业务需要限额时可在配置中增加 `notification_policy`，包含 `limit`（1 到 10000）和 `window_seconds`（1 到 86400）。默认关闭。窗口按本机数据库中新提交通知的数量计算，包含已过期或失败项，跨重启有效。超额返回 429 和 `notification_budget_exceeded`，重复键查询、聊天回复和同一通知的分段不占新名额。上游实际限流仍触发通道冷却。回退不支持此配置的程序前移除该可选字段。

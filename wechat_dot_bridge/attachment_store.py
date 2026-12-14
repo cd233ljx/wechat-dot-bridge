@@ -65,9 +65,14 @@ class AttachmentStore:
 
     def attachment_metadata(self, message_id):
         with self.lock:
-            self._message(message_id, self._binding())
-            return [dict(r) for r in self.db.execute(
-                "SELECT id AS attachment_id,kind,name,status,error,length(data) AS size FROM attachments WHERE message_id=? OR id IN (SELECT attachment_id FROM attachment_links WHERE message_id=?) ORDER BY rowid", (message_id,message_id))]
+            binding = self._binding()
+            self._message(message_id, binding)
+            return [dict(r) for r in self.db.execute("""
+                SELECT id AS attachment_id,kind,name,status,error,length(data) AS size,
+                       CASE WHEN message_id=? THEN 'current' ELSE 'linked' END AS source
+                FROM attachments WHERE account=? AND peer=? AND
+                (message_id=? OR id IN (SELECT attachment_id FROM attachment_links WHERE message_id=?))
+                ORDER BY source,rowid""", (message_id, binding["id"], binding["owner"], message_id, message_id))]
 
     def _attachment(self, attachment_id):
         binding = self._binding()
@@ -165,25 +170,40 @@ class AttachmentStore:
                 self.db.execute("DELETE FROM attachment_uploads WHERE id=?", (uid,))
             elif offset or not final:
                 raise BridgeError("upload_id_required")
-            if kind == "auto":
-                from .artifacts import detect_kind
-                kind = detect_kind(data,name)
-            if kind == "image":
-                image_preview(data)
-            material = json.dumps([binding["id"], binding["owner"], kind, name]).encode() + data
-            aid = "att_" + hashlib.sha256(material).hexdigest()
-            if not self.db.execute("SELECT 1 FROM attachments WHERE id=?", (aid,)).fetchone():
-                self._cache_room(len(data))
-                self.db.execute("""INSERT INTO attachments
-                    (id,account,peer,kind,name,descriptor,data,status,created_at) VALUES(?,?,?,?,?,'{}',?,'ready',?)""",
-                    (aid, binding["id"], binding["owner"], kind, name, data,self.clock()))
-            else:
-                existing = self.db.execute("SELECT status FROM attachments WHERE id=?", (aid,)).fetchone()
-                if existing["status"] == "expired":
-                    self._cache_room(len(data))
-                    self.db.execute("UPDATE attachments SET data=?,status='ready',error=NULL,created_at=? WHERE id=?", (data,self.clock(),aid))
+            result = self._save_staged(binding, data, kind, name)
             if upload_id is not None:
-                self.db.execute("INSERT INTO completed_uploads VALUES(?,?,?,?,?,?)", (uid, requested_kind, name, offset, final_digest, aid))
+                self.db.execute("INSERT INTO completed_uploads VALUES(?,?,?,?,?,?)",
+                                (uid, requested_kind, name, offset, final_digest, result["attachment_id"]))
+            return result
+
+    def stage_import(self, data, kind, name):
+        """Full local bytes need one atomic write, no resumable upload state."""
+        if kind not in ("auto", "image", "file", "video", "voice"):
+            raise BridgeError("media_invalid")
+        if not data or len(data) > MAX_MEDIA:
+            raise BridgeError("media_too_large")
+        with self._transaction():
+            return self._save_staged(self._binding(), data, kind, safe_name(name))
+
+    def _save_staged(self, binding, data, kind, name):
+        if kind == "auto":
+            from .artifacts import detect_kind
+            kind = detect_kind(data,name)
+        if kind == "image":
+            image_preview(data)
+        digest = hashlib.sha256(json.dumps([binding["id"], binding["owner"], kind, name]).encode())
+        digest.update(data)
+        aid = "att_" + digest.hexdigest()
+        if not self.db.execute("SELECT 1 FROM attachments WHERE id=?", (aid,)).fetchone():
+            self._cache_room(len(data))
+            self.db.execute("""INSERT INTO attachments
+                (id,account,peer,kind,name,descriptor,data,status,created_at) VALUES(?,?,?,?,?,'{}',?,'ready',?)""",
+                (aid, binding["id"], binding["owner"], kind, name, data,self.clock()))
+        else:
+            existing = self.db.execute("SELECT status FROM attachments WHERE id=?", (aid,)).fetchone()
+            if existing["status"] == "expired":
+                self._cache_room(len(data))
+                self.db.execute("UPDATE attachments SET data=?,status='ready',error=NULL,created_at=? WHERE id=?", (data,self.clock(),aid))
         return {"attachment_id": aid, "kind": kind, "name": name, "size": len(data)}
 
     def cleanup_media(self, retention_days=None, upload_hours=None):

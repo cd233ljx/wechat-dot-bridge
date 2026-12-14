@@ -11,6 +11,8 @@ MAX_NOTIFICATION_BYTES = 65536
 
 
 class NotificationStore:
+    notification_policy = None
+
     def queue_notification(self, key, text, expires_at=None):
         if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", key):
             raise BridgeError("invalid_key")
@@ -44,6 +46,14 @@ class NotificationStore:
                     AND status IN ('queued','sending')""", scope).fetchone()[0]
                 if pending >= 32:
                     raise BridgeError("send_queue_full")
+                # Admission counts logical submissions in SQLite, not attempts
+                # or parts. Duplicate lookups and interactive replies bypass it.
+                if self.notification_policy:
+                    cutoff = now - self.notification_policy["window_seconds"]
+                    used = self.db.execute("""SELECT count(*) FROM notifications
+                        WHERE account=? AND peer=? AND created_at>?""", (*scope, cutoff)).fetchone()[0]
+                    if used >= self.notification_policy["limit"]:
+                        raise BridgeError("notification_budget_exceeded")
                 self.db.execute("""INSERT INTO notifications(id,account,peer,digest,expires_at,status,created_at)
                     VALUES(?,?,?,?,?,'queued',?)""", (identifier, *scope, digest, expires_at, now))
                 self.db.executemany("INSERT INTO notification_parts(notification_id,part,text) VALUES(?,?,?)",
@@ -59,6 +69,38 @@ class NotificationStore:
                 raise BridgeError("unknown_notification")
             return dict(row)
 
+    def notification_summary(self, now):
+        """Owner-only counters by submission time. Never include caller data."""
+        with self.lock:
+            binding = self.get_binding()
+            totals, recent, errors = {}, {}, {}
+            summary = {"total": totals, "last_24h": recent, "errors_24h": errors,
+                       "oldest_queued_seconds": None}
+            if not binding:
+                return summary
+            rows = self.db.execute("""SELECT status,error,count(*) AS n,
+                sum(created_at>=?) AS recent,min(created_at) AS oldest
+                FROM notifications WHERE account=? AND peer=? GROUP BY status,error""",
+                (now - 86400, binding["id"], binding["owner"]))
+            for row in rows:
+                status = row["status"]
+                if status not in {"queued", "sending", "accepted", "failed", "expired", "uncertain",
+                                  "partial", "auth_required", "context_required"}:
+                    status = "unknown"
+                totals[status] = totals.get(status, 0) + row["n"]
+                if row["recent"]:
+                    recent[status] = recent.get(status, 0) + row["recent"]
+                    if row["error"]:
+                        category = row["error"] if row["error"] in {
+                            "rate_limited", "fresh_context_required", "auth_required", "context_required",
+                            "network_timeout", "network_error", "notification_expired", "restart_during_send",
+                            "send_rejected", "response_invalid"} else "operation_failed"
+                        errors[category] = errors.get(category, 0) + row["recent"]
+                if status == "queued":
+                    summary["oldest_queued_seconds"] = max(summary["oldest_queued_seconds"] or 0,
+                                                           int(now - row["oldest"]))
+            return summary
+
     def _expire_notifications(self, scope):
         self.db.execute("""UPDATE notifications SET status='expired',error='notification_expired'
             WHERE account=? AND peer=? AND status='queued' AND expires_at<=?""", (*scope, self.clock()))
@@ -68,7 +110,10 @@ class NotificationStore:
         self._expire_notifications(scope)
         row = self.db.execute("""SELECT n.id,p.part,p.text FROM notifications n
             JOIN notification_parts p ON p.notification_id=n.id WHERE n.account=? AND n.peer=?
-            AND n.status='queued' AND p.accepted=0 ORDER BY n.created_at,n.rowid,p.part LIMIT 1""", scope).fetchone()
+            AND n.status='queued' AND p.accepted=0
+            ORDER BY EXISTS(SELECT 1 FROM notification_parts done
+                            WHERE done.notification_id=n.id AND done.accepted=1) DESC,
+                     n.expires_at IS NULL,n.expires_at,n.created_at,n.rowid,p.part LIMIT 1""", scope).fetchone()
         if row is None:
             return None
         context = self._latest_context(binding)

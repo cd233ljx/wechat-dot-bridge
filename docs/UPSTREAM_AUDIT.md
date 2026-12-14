@@ -15,6 +15,12 @@
 审查包含上游相关测试源码。本地环境没有 Go，没有运行 cc-connect 的测试，也不宣称覆盖未来版本。
 分轮复现、修改和验证过程见 [历史审查](history/UPSTREAM_AUDIT.md)。
 
+## 本轮增量核对
+
+[cc-connect 362fe1a](https://github.com/chenhg5/cc-connect/blob/362fe1afa5e4a2f20b859b279c4f5928e328fa1b/platform/weixin/weixin.go#L658-L912) 的 Reply / Send 区分回复上下文，sendChunks 进入 checkSendQuota，再由 sendChunk 识别限流。[测试](https://github.com/chenhg5/cc-connect/blob/362fe1afa5e4a2f20b859b279c4f5928e328fa1b/platform/weixin/weixin_test.go#L673-L930) 覆盖普通回复绕过预算、推送限额及恢复上下文。这里在 SQLite 事务中只对本机新提交通知计数，默认不开启固定额度，媒体回复仍归属原来信。真实微信限流继续触发全局冷却。
+
+[腾讯插件 ffc7ae1](https://github.com/Tencent/openclaw-weixin/blob/ffc7ae1686e84da944579af37f4fbef522183688/CHANGELOG.md) 的入站合并和单条媒体失败隔离依赖本地执行器。桥接遵守 [MCP Events](https://developers.openai.com/plugins/build/mcp-events) 每请求一个事件，只在同一任务收到多个 ID 后显式批量读。旧引用独立下载，预览失败保留其他附件。参考 [dots-wechat-bridge 0.5.0](https://github.com/RerrentLinden/dots-wechat-bridge/tree/b00ebf8ae009556959917bdc802a8ed202e28d1e) 的分阶段回复和流式上传，沿用已有幂等键、cryptography 和 HTTPCore。无新运行依赖，未执行上游测试。
+
 ## 保留的设计
 
 | 对照点 | 本桥接的适配 |
