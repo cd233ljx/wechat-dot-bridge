@@ -1,54 +1,57 @@
 # WeChat Dot Bridge
 
-为本机 webhook 和自动化提供微信通知接口，也支持在微信里和已有的 OpenAI dot 聊天。
+在微信里和已有的 **OpenAI dot** 聊天，或让服务器直接把备份结果、训练进度和定时提醒发给你。
 
-你发来文字、图片或文件，桥接把来信交给 dot，再把它的回复送回同一个微信对话。模型能力仍由原 dot 提供，桥接本身只负责消息收发。
+桥接运行在你的 Linux 主机上，无需开放公网入站端口。当前为 **0.1.0 实验版**，仅支持绑定账号的本人私聊。
 
-## 从本机发通知
+| 用途 | 需要准备 | 接入指南 |
+| --- | --- | --- |
+| 只收微信通知 | 微信绑定和本机脚本，无需 dot 或 Tunnel | [启动通知服务](docs/NOTIFICATIONS.md#只收通知) |
+| 和 dot 聊天，同时收通知 | 已有 dot、私人开发者插件、[Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels) 和 [MCP Events](https://developers.openai.com/plugins/build/mcp-events) 权限 | [安装用户服务](docs/INSTALL.md) → [连接 dot](docs/DOT_SETUP.md) |
 
-已有桥接服务会在私有状态目录创建 `notify.sock`。调用方只需提交事件的唯一键和消息正文：
+## 快速开始
 
-```bash
-curl --unix-socket "$WDB_STATE/notify.sock" http://localhost/v1/notifications \
-  -H 'Content-Type: application/json' -H 'Idempotency-Key: backup-2026-01-01' \
-  -d '{"text":"服务器备份完成"}'
-```
-
-返回的 ID 可用来查询发送状态。只使用通知接口时，完成微信绑定后用 `serve-local` 启动，无需 dot 或 Tunnel。[本机接口与启动说明](docs/NOTIFICATIONS.md)
-
-## 能做什么
-
-- 文字聊天，同一条来信可以先回进度，再回结果；长回复自动分段。
-- 收取和回传图片、文件、视频，读取文本附件，处理引用内容。
-- 接收微信语音及平台提供的转写；其他音频转换需要可选编解码器。
-- 保存待处理消息和发送状态，提供输入提示、备份与故障恢复。
-
-当前是 **0.1.0 实验性版本**，面向 Linux / systemd 和本人单账号私聊。具体能力和微信端确认情况见 [能力说明](docs/CAPABILITIES.md)。
-
-## 开始使用
-
-接入 dot 聊天需要已有 dot、个人开发者插件权限，以及仅自己可用的 [Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels) 和 [MCP Events](https://developers.openai.com/plugins/build/mcp-events) 能力。先确认账户具备这些条件，再准备 Python 3.11+ 和 uv。
-
-在源码目录安装锁定的依赖：
+准备 Python 3.11+ 和 [uv](https://docs.astral.sh/uv/)，然后在 Linux 上运行以下命令。
 
 ```bash
+git clone https://github.com/cd233ljx/wechat-dot-bridge.git
+cd wechat-dot-bridge
 uv sync --locked --all-extras
 ```
 
-接下来按 [安装指南](docs/INSTALL.md)准备本机服务和微信绑定，再按 [dot 接入说明](docs/DOT_SETUP.md)连接你原来的 dot。安装脚本会生成配置，服务由你确认后启动。
+接下来按上表的指南绑定微信并启动服务。**同一个微信绑定只能有一个接收端。** 已运行 dot 桥接时，直接使用内置通知接口，无需再启动 `serve-local`。
 
-插件应只供自己使用。消息和附件保存在本机私有目录；dot 读取后的内容仍会进入你的 OpenAI 会话。发送结果不确定时会保留 `uncertain`，由你核对后处理。
+## 从本机发一条微信通知
 
-## 文档
+先在绑定的微信私聊里发一个英文句点 `.`，让桥接取得发送上下文。然后用运行桥接的系统用户在本机执行以下命令。若安装时自定义了状态目录，请相应修改 `WDB_STATE`。
 
-- [安装](docs/INSTALL.md) · [连接 dot 与工具清单](docs/DOT_SETUP.md)
-- [排查、升级和备份](docs/OPERATIONS.md) · [微信端验收](docs/ACCEPTANCE.md)
-- [贡献指南](CONTRIBUTING.md) · [变更记录](CHANGELOG.md) · [安全报告](SECURITY.md)
+```bash
+WDB_STATE="$HOME/.local/share/wechat-dot-bridge"
+curl -sS --unix-socket "$WDB_STATE/notify.sock" http://localhost/v1/notifications \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: backup-demo-001' \
+  -d '{"text":"服务器备份完成，校验通过。"}'
+```
 
-## 实现与致谢
+请求通过私有 Unix socket 提交，收件人固定为你自己。每条新通知换一个 `Idempotency-Key`。如果提交超时，使用相同的键和正文重试可避免重复提交。
 
-Python、官方 MCP SDK、AnyIO、HTTPCore、Standard Webhooks 和 SQLite 负责协议与运行机制，依赖版本保存在 `uv.lock`。
+返回的 `id` 可用于[查询发送状态](docs/NOTIFICATIONS.md#核对结果)。`queued` 表示已排队，`accepted` 表示微信接口已受理，手机是否收到还需另行确认。若结果为 `uncertain`，桥接不会自动重发，请先核对手机。
 
-微信协议参考 [Tencent/openclaw-weixin](https://github.com/Tencent/openclaw-weixin)，微信通道和会话生命周期参考 [cc-connect](https://github.com/chenhg5/cc-connect) 的固定版本；参考版本、调用链和适配差异见 [上游审查](docs/UPSTREAM_AUDIT.md)。
+> [!TIP]
+> **长时间没聊天，想继续收通知？** 本项目实测，超过 24 小时没给机器人发消息时，微信可能拒绝主动推送。单独发送英文句点 `.` 可[静默刷新会话](docs/NOTIFICATIONS.md#静默刷新微信会话)，不会触发 dot、输入提示或自动回复。聊天模式下，中文句号 `。`、带空格的文本和引用消息仍会交给 dot。
+
+## 在微信里使用 dot
+
+- 连发几张截图，再问「这几次报错有什么共同点？」dot 可以合并处理多条来信。
+- 发一份文本文件，请 dot 整理后把结果作为文件传回微信。长任务可以先回进度，再回结果。
+- 引用之前的消息继续提问，或发一条语音。桥接会尝试还原引用，保留语音和微信提供的转写。视频也能收发，具体理解能力取决于 dot。
+
+模型能力来自原有 dot。桥接把消息、附件和发送状态保存在本机私有目录，dot 读取的内容会进入你的 OpenAI 会话。请保持插件仅本人可用。详见[能力与实测范围](docs/CAPABILITIES.md)和[数据安全边界](docs/SECURITY.md)。
+
+## 文档与维护
+
+[文档索引](docs/README.md) · [微信端验收](docs/ACCEPTANCE.md) · [排查、备份与升级](docs/OPERATIONS.md) · [变更记录](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md) · [报告安全问题](SECURITY.md)
+
+项目使用 Python、官方 MCP SDK、AnyIO、HTTPCore、Standard Webhooks 和 SQLite。微信协议参考 [Tencent/openclaw-weixin](https://github.com/Tencent/openclaw-weixin)，通道和会话管理参考 [cc-connect](https://github.com/chenhg5/cc-connect)。[上游审查](docs/UPSTREAM_AUDIT.md)记录了参考版本与适配差异。
 
 原创代码采用 [MIT](LICENSE)，第三方来源见 [NOTICE](NOTICE.txt)。本项目与 OpenAI、腾讯无隶属或背书关系。

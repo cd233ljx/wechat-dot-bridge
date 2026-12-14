@@ -1,14 +1,52 @@
 # 本机微信通知接口
 
-已有 `serve` 服务会同时提供本接口。独立使用时，先在源码目录运行 `uv sync --locked --all-extras`，按[微信绑定说明](INSTALL.md#3-导入绑定或扫码)选择导入或扫码。只使用通知时可以跳过 Tunnel 配置，直接指定状态目录。确认原接收端已停止后运行：
+已有 dot 桥接服务时，使用配置中 `state_dir` 的值设置 `WDB_STATE`，直接跳到[提交通知](#提交)。同一绑定只能运行一个接收端。
+
+## 只收通知
+
+独立模式无需 dot、Tunnel 或安装脚本。在[准备好源码和依赖](../README.md#快速开始)后，从项目根目录执行以下步骤。若已有其他程序接收同一绑定的消息，先停止旧接收端，包括其他主机上的实例。
+
+### 绑定微信
+
+在同一个终端设置状态目录。已有桥接绑定时，使用原有的状态目录并直接[启动服务](#启动服务)。
 
 ```bash
 export WDB_STATE="$HOME/.local/share/wechat-dot-bridge"
+```
+
+首次绑定可以扫码，也可以导入已有绑定。选择扫码时，先生成本地二维码。
+
+```bash
+uv run --locked --all-extras wechat-dot-bridge --state-dir "$WDB_STATE" login-start
+uv run --locked --all-extras python scripts/render_login_qr.py \
+  --state-dir "$WDB_STATE" --output "$WDB_STATE/weixin-login-qr.png"
+```
+
+在可信设备上打开 `$WDB_STATE/weixin-login-qr.png`，用手机微信扫码确认。不要把二维码上传到公共图床或发给他人。回到终端查询结果。
+
+```bash
+uv run --locked --all-extras wechat-dot-bridge --state-dir "$WDB_STATE" login-poll
+```
+
+等待中可重复查询。若返回 `requires_phone_verification: true`，在命令末尾加 `--verification-code` 后按提示输入。确认 `confirmed` 后继续。
+
+若选择[导入已有的 OpenClaw 或 cc-connect 绑定](INSTALL.md#3-导入绑定或扫码)，跳过扫码步骤，将下面的示例路径换成自己的绑定文件路径。
+
+```bash
+uv run --locked --all-extras wechat-dot-bridge --state-dir "$WDB_STATE" \
+  import-binding /private/path/to/selected-account.json
+```
+
+### 启动服务
+
+```bash
 uv run --locked wechat-dot-bridge --state-dir "$WDB_STATE" resume --confirm-single-consumer
 uv run --locked wechat-dot-bridge --state-dir "$WDB_STATE" serve-local
 ```
 
-先在微信向已绑定会话发一条消息，服务需要该会话的上下文。已有服务使用配置中的实际状态目录。两种启动模式共用进程锁与唯一发送队列。独立模式消费来信以更新发送上下文，期间收到的来信不会排入 dot 待办。需要同时聊天时使用原有的 `serve`。
+`serve-local` 在前台运行。保持终端开启，在微信向已绑定会话发一个英文句点 `.`，然后另开终端，设置相同的 `WDB_STATE` 并[提交通知](#提交)。独立模式下的所有来信都只用于更新发送上下文，不会排入 dot 待办。
+
+## 使用通知接口
 
 ### 静默刷新微信会话
 

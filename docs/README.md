@@ -1,6 +1,6 @@
 # 文档
 
-第一次使用，先看 [安装](INSTALL.md)，再看 [连接 dot](DOT_SETUP.md)。
+只需要收微信提醒，按[本机通知指南](NOTIFICATIONS.md#只收通知)独立运行。想同时和 dot 聊天，先看[安装](INSTALL.md)，再看[连接 dot](DOT_SETUP.md)。
 
 | 你想了解什么 | 文档 |
 | --- | --- |
