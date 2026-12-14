@@ -128,6 +128,43 @@ class StoreTests(unittest.TestCase):
         self.store.queue_reply(identifier, "回答")
         self.assertEqual(self.store.ingest(ACCOUNT, [batch[-1]], "freed-slot"), 1)
 
+    def test_silent_refresh_is_atomic_at_capacity_and_deduplicated_after_restart(self):
+        refresh = message("ping", ".", 101, "fixture-new")
+        with patch("wechat_dot_bridge.store.MAX_PENDING", 0):
+            self.expect_error("inbox_full", self.store.ingest, ACCOUNT, [refresh, message()], "rollback")
+            self.assertEqual(self.store.get_binding()["cursor"], "initial-fixture-cursor")
+            self.expect_error("fresh_context_required", self.store.queue_notification, "job", "通知")
+            self.assertEqual(self.store.ingest(ACCOUNT, [refresh], "saved"), 0)
+        self.reopen()
+        self.assertEqual(self.store.get_binding()["cursor"], "saved")
+        self.assertEqual(self.store.ingest(ACCOUNT, [refresh, message("older", ".", 100),
+                                                   message("missing", ".", 102, None)], "next"), 0)
+        self.assertEqual(self.store.list_pending(), [])
+        self.assertEqual(self.store.db.execute("SELECT count(*) FROM messages").fetchone()[0], 2)
+        self.store.queue_notification("job", "通知")
+        self.assertEqual(self.store.claim_send()["context_token"], "fixture-new")
+
+    def test_period_never_swallows_attachments_quotes_or_updates_for_another_owner(self):
+        self.expect_error("owner_identity_mismatch", self.store.ingest, ACCOUNT,
+                          [message(text=".", peer="other")], "ignored")
+        self.assertEqual(self.store.get_binding()["cursor"], "initial-fixture-cursor")
+        self.assertEqual(self.store.ingest(ACCOUNT, [
+            message("image", ".", attachments=[{"kind": "image", "error": "media_unavailable"}]),
+            message("quote", ".", quotes=[{"source_id": "999"}])], "saved"), 2)
+        image, quote = self.store.list_pending()
+        self.assertEqual(self.store.read_message(image["message_id"])["attachments"][0]["kind"], "image")
+        self.assertTrue(self.store.read_message(quote["message_id"])["quotes"])
+
+    def test_silent_refresh_does_not_resend_uncertain_or_failed_messages(self):
+        for i, status in enumerate(("uncertain", "failed")):
+            mid = self.add(message(str(i)))
+            self.store.queue_reply(mid, "原答复")
+            self.store.claim_send()
+            self.store.finish_send(mid, status, "network_timeout" if i == 0 else "rate_limited")
+        self.assertEqual(self.store.ingest(ACCOUNT, [message("ping", ".", 101)], "next"), 0)
+        self.assertIsNone(self.store.claim_send())
+        self.assertEqual(self.store.get_status()["reply_status"], {"uncertain": 1, "failed": 1})
+
     def test_reply_is_immutable_idempotent_and_client_id_is_stable(self):
         identifier = self.add()
         first = self.store.queue_reply(identifier, "准确回复", "answer")

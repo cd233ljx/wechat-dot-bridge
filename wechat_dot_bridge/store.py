@@ -272,7 +272,10 @@ class Store(AttachmentStore, WorkStore, NotificationStore):
             aliases=[rid for value in aliases if (rid:=reference_id(value))]
             received_at=message.get("received_at",self.clock())
             if not _timestamp(received_at):raise BridgeError("invalid_inbound_message")
-            normalized.append((source, peer, text, float(created_at), context, refs, quotes, aliases,received_at))
+            silent_refresh = (text == "." and message.get("plain_text", True) is True
+                              and not refs and not quotes)
+            normalized.append((source, peer, text, float(created_at), context, refs, quotes, aliases,
+                               received_at, silent_refresh))
         new_ids = []
         with self._transaction():
             binding = self._binding()
@@ -285,7 +288,8 @@ class Store(AttachmentStore, WorkStore, NotificationStore):
                 "SELECT count(*) FROM messages m JOIN message_work w ON w.message_id=m.id WHERE account=? AND peer=? AND w.state!='completed'",
                 (binding["id"], binding["owner"])).fetchone()[0]
             added = 0
-            for source, peer, text, created_at, context, refs, quotes, aliases,received_at in normalized:
+            from .timing import record as trace
+            for source, peer, text, created_at, context, refs, quotes, aliases, received_at, silent_refresh in normalized:
                 if peer != binding["owner"]:
                     raise BridgeError("owner_identity_mismatch")
                 identifier = _opaque_id(binding["id"], peer, source)
@@ -293,12 +297,16 @@ class Store(AttachmentStore, WorkStore, NotificationStore):
                                    "SELECT 1 FROM retired_messages WHERE id=? LIMIT 1",
                                    (identifier, identifier)).fetchone():
                     continue
-                if context_only:
+                if context_only or silent_refresh:
+                    # Reuse the local notification path. Completing in this
+                    # transaction keeps the refresh out of Events and typing.
                     if context:
                         self.db.execute("""INSERT INTO messages(id,account,peer,source_id,text,created_at,context_token)
                             VALUES(?,?,?,?,'',?,?)""", (identifier, account_id, peer, source, created_at, context))
                         self._ensure_work(identifier)
                         self.db.execute("UPDATE message_work SET state='completed' WHERE message_id=?", (identifier,))
+                        if silent_refresh and not context_only:
+                            trace(self, identifier, "received", at=received_at, outcome="context_only")
                     continue
                 if count + added >= MAX_PENDING:
                     raise BridgeError("inbox_full")
@@ -341,7 +349,6 @@ class Store(AttachmentStore, WorkStore, NotificationStore):
                     self.db.execute("INSERT OR IGNORE INTO message_aliases VALUES(?,?,?,?)", (binding["id"],peer,alias,identifier))
                 for position,has_id,status,resolved,shape in quote_states:
                     self.db.execute("INSERT INTO message_quotes VALUES(?,?,?,?,?,?)", (identifier,position,has_id,status,resolved,shape))
-                from .timing import record as trace
                 trace(self,identifier,"received",at=received_at)
                 # Inline quote media and a cache hit may describe the same bytes.
                 from .attachment_store import media_identity

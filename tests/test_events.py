@@ -9,7 +9,7 @@ import ssl
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from wechat_dot_bridge.errors import BridgeError
 from wechat_dot_bridge.events import (Events, MAX_ATTEMPTS, MAX_DNS_RESPONSE,
@@ -17,6 +17,9 @@ from wechat_dot_bridge.events import (Events, MAX_ATTEMPTS, MAX_DNS_RESPONSE,
                                       secure_post, signed_headers)
 from wechat_dot_bridge.store import Store
 from wechat_dot_bridge.net_transport import NetworkResponse
+from wechat_dot_bridge.timing import report
+from wechat_dot_bridge.transport import WeixinWorker
+from wechat_dot_bridge.typing import TypingIndicator
 
 
 class FakeClock:
@@ -66,6 +69,59 @@ class EventTests(unittest.TestCase):
         params = json.loads(json.dumps(self.params))
         params["delivery"].pop("secret")
         return self.events.unsubscribe(params)
+
+    def test_period_updates_context_without_event_typing_or_reply(self):
+        self.events.subscribe(self.params)
+        self.callback.calls.clear()
+        client = Mock(clock=self.clock)
+        raw = {"message_id": 10, "from_user_id": "fixture-owner", "message_type": 1,
+               "message_state": 2, "context_token": "fixture-new",
+               "item_list": [{"type": 1, "text_item": {"text": "."}}]}
+        client.poll.return_value = {"msgs": [raw], "get_updates_buf": "after-period"}
+        typing = TypingIndicator(self.store, client, clock=self.clock)
+        received = Mock(wraps=typing.received)
+        worker = WeixinWorker(self.store, client, on_received=received)
+        self.assertTrue(worker.poll_once())
+        self.assertEqual(worker.poll_added, 0)
+        self.assertEqual(self.store.get_binding()["cursor"], "after-period")
+        self.assertEqual(self.store.list_pending(), [])
+        received.assert_not_called()
+        self.assertEqual(typing.status()["waiting_leases"], 0)
+        self.assertFalse(worker.send_once())
+        client.send.assert_not_called()
+        self.assertFalse(self.events.deliver_once())
+        self.assertEqual(self.callback.calls, [])
+        timeline = report(self.store, 1)["messages"][0]["timeline"]
+        self.assertEqual([(r["stage"], r["outcome"]) for r in timeline], [("received", "context_only")])
+        self.store.queue_notification("next", "下一条业务通知")
+        self.assertEqual(self.store.claim_send()["context_token"], "fixture-new")
+
+    def test_mixed_poll_passes_only_real_messages_to_presence_and_events(self):
+        self.events.subscribe(self.params)
+        self.callback.calls.clear()
+        client = Mock(clock=self.clock)
+        items = [[{"type": 1, "text_item": {"text": value}}]
+                 for value in ("开始", ".", "。", " .", ". ", "..", "结束.")]
+        period = items[1][0]
+        items.extend([[{"type": 3, "voice_item": {"text": "."}}],
+                      [dict(period, ref_msg={"svr_id": "123"})],
+                      [{"type": 1}, period]])
+        client.poll.return_value = {"msgs": [
+            {"message_id": i, "from_user_id": "fixture-owner", "message_type": 1,
+             "message_state": 2, "context_token": "fixture-context", "item_list": parts}
+            for i, parts in enumerate(items, 1)]}
+        received = Mock()
+        worker = WeixinWorker(self.store, client, on_received=received)
+        self.assertTrue(worker.poll_once())
+        self.assertEqual(worker.poll_added, len(items) - 1)
+        pending = tuple(row["message_id"] for row in self.store.list_pending())
+        received.assert_called_once_with(pending)
+        for mid in pending:
+            self.assertTrue(self.events.deliver_once())
+            self.assertEqual(json.loads(self.callback.calls[-1][1])["data"]["message_id"], mid)
+        self.assertFalse(self.events.deliver_once())
+        self.assertEqual([self.store.read_message(mid)["text"] for mid in pending],
+                         ["开始", "。", " .", ". ", "..", "结束.", ".", ".", "."])
 
     def test_media_event_waits_for_download_but_failed_media_is_not_lost(self):
         self.events.subscribe(self.params)
